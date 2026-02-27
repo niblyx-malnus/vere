@@ -5,6 +5,7 @@
 #include "c3/c3.h"
 #include "version.h"
 #include "noun.h"
+#include "events.h"
 #include "pace.h"
 #include "types.h"
 #include "vere.h"
@@ -13,8 +14,12 @@
 #include "db/lmdb.h"
 #include <mars.h>
 #include <stdio.h>
+#include <sys/mman.h>
 
 c3_c tac_c[256];  //  tracing label
+
+//  page byte size for loom page alignment
+//
 
 /*
 ::  peek=[gang (each path $%([%once @tas @tas path] [%beam @tas beam]))]
@@ -28,6 +33,8 @@ c3_c tac_c[256];  //  tracing label
       [%peek mil=@ peek]
       [%poke mil=@ ovum]
       [%sync %save ~]
+      [%plea len=@]
+      [%done ~]
   ==
 +$  gift                                                ::  mars -> urth
   $%  [%live ~]
@@ -37,6 +44,7 @@ c3_c tac_c[256];  //  tracing label
       [%poke p=(each (list ovum) (list goof))]
       [%ripe [pro=%2 kel=wynn] [who=@p fake=?] eve=@ mug=@]
       [%sync eve=@ mug=@]
+      [%plea nam=@t len=@]
   ==
 --
 */
@@ -435,7 +443,7 @@ _mars_sure_feck(u3_mars* mar_u, c3_w pre_w, u3_noun vir)
 /* _mars_peek(): dereference namespace.
 */
 static u3_noun
-_mars_peek(c3_w mil_w, u3_noun sam)
+_mars_peek(c3_h mil_h, u3_noun sam)
 {
   c3_t  tac_t = !!( u3C.wag_h & u3o_trace );
   c3_c  lab_c[2056];
@@ -453,7 +461,7 @@ _mars_peek(c3_w mil_w, u3_noun sam)
     u3t_event_trace(lab_c, 'B');
   }
 
-  u3_noun pro = u3v_soft_peek(mil_w, sam);
+  u3_noun pro = u3v_soft_peek(mil_h, sam);
 
   if ( tac_t ) {
     u3t_event_trace(lab_c, 'E');
@@ -465,7 +473,7 @@ _mars_peek(c3_w mil_w, u3_noun sam)
 /* _mars_poke(): attempt to compute an event. [*eve] is RETAINED.
 */
 static c3_o
-_mars_poke(c3_w mil_w, u3_noun* eve, u3_noun* out)
+_mars_poke(c3_h mil_h, u3_noun* eve, u3_noun* out)
 {
   c3_t tac_t = !!( u3C.wag_h & u3o_trace );
   c3_c tag_c[9];
@@ -513,7 +521,7 @@ _mars_poke(c3_w mil_w, u3_noun* eve, u3_noun* out)
   {
     u3_noun pro;
 
-    if ( c3y == (ret_o = u3v_poke_sure(mil_w, u3k(*eve), &pro)) ) {
+      if ( c3y == (ret_o = u3v_poke_sure(mil_h, u3k(*eve), &pro)) ) {
       *out = pro;
     }
     else if ( c3__evil == u3h(pro) ) {
@@ -524,7 +532,7 @@ _mars_poke(c3_w mil_w, u3_noun* eve, u3_noun* out)
 
       *eve = _mars_make_crud(*eve, u3k(dud));
 
-      if ( c3y == (ret_o = u3v_poke_sure(mil_w, u3k(*eve), &pro)) ) {
+    if ( c3y == (ret_o = u3v_poke_sure(mil_h, u3k(*eve), &pro)) ) {
         *out = pro;
         u3z(dud);
       }
@@ -568,6 +576,14 @@ _mars_work(u3_mars* mar_u, u3_noun jar)
 
   if ( c3n == u3r_cell(jar, &tag, &dat) ) {
     fprintf(stderr, "mars: fail a\r\n");
+    u3z(jar);
+    return c3n;
+  }
+
+  //  when awaiting %done, only accept %done
+  //
+  if ( u3_mars_plea_e == mar_u->sat_e && c3__done != tag ) {
+    fprintf(stderr, "mars: expected %%done, got other\r\n");
     u3z(jar);
     return c3n;
   }
@@ -723,6 +739,139 @@ _mars_work(u3_mars* mar_u, u3_noun jar)
     case c3__exit: {
       u3z(jar);
       mar_u->sat_e = u3_mars_exit_e;
+    } break;
+
+    //  [%plea len=@]: create shared memory region for large poke transfer
+    //
+    //    allocates a shm object of [len_d] bytes, sends its name back
+    //    to urth so urth can mmap and fill it with jammed poke data.
+    //    no loom allocation is done here; we wait for %done to read it.
+    //
+    case c3__plea: {
+      c3_d len_d;
+
+      if ( c3n == u3r_safe_chub(dat, &len_d) ) {
+        u3z(jar);
+        return c3n;
+      }
+      u3z(jar);
+
+      //  create named shared memory region
+      //
+      static c3_d seq_d = 0;
+      c3_c nam_c[256];
+      snprintf(nam_c, sizeof(nam_c),
+               "/urbit-plea-%d-%" PRIu64, getpid(), seq_d++);
+
+      c3_i shm_i = shm_open(nam_c, O_CREAT | O_RDWR, 0600);
+
+      if ( -1 == shm_i ) {
+        fprintf(stderr, "mars: plea: shm_open(%s) failed: %s\r\n",
+                        nam_c, strerror(errno));
+        return c3n;
+      }
+
+      if ( -1 == ftruncate(shm_i, len_d) ) {
+        fprintf(stderr, "mars: plea: ftruncate(%" PRIu64 ") failed: %s\r\n",
+                        len_d, strerror(errno));
+        close(shm_i);
+        shm_unlink(nam_c);
+        return c3n;
+      }
+
+      close(shm_i);
+
+      //  save plea state for %done handling
+      //
+      mar_u->pla_u.nam_c = strdup(nam_c);
+      mar_u->pla_u.len_d = len_d;
+
+      //  transition to plea-wait state
+      //
+      mar_u->sat_e = u3_mars_plea_e;
+
+      //  send [%plea nam len] back to urth
+      //
+      _mars_gift(mar_u,
+        u3nt(c3__plea,
+             u3i_string(nam_c),
+             u3i_chub(len_d)));
+    } break;
+
+    //  [%done ~]: urth has finished writing jammed poke into shm
+    //
+    //    mmap the shm read-only, cue the jam directly from it,
+    //    then unmap and unlink before executing the poke.  this
+    //    avoids any copy of the data onto the loom.
+    //
+    case c3__done: {
+      u3z(jar);
+
+      if ( u3_mars_plea_e != mar_u->sat_e ) {
+        fprintf(stderr, "mars: unexpected %%done\r\n");
+        return c3n;
+      }
+
+      c3_c* nam_c = mar_u->pla_u.nam_c;
+      c3_d  len_d = mar_u->pla_u.len_d;
+
+      //  open and map the shm read-only
+      //
+      c3_i shm_i = shm_open(nam_c, O_RDONLY, 0);
+
+      if ( -1 == shm_i ) {
+        fprintf(stderr, "mars: done: shm_open(%s) failed: %s\r\n",
+                        nam_c, strerror(errno));
+        shm_unlink(nam_c);
+        c3_free(nam_c);
+        mar_u->pla_u.nam_c = 0;
+        mar_u->sat_e = u3_mars_work_e;
+        return c3n;
+      }
+
+      const c3_y* byt_y = mmap(0, len_d, PROT_READ,
+                                MAP_SHARED, shm_i, 0);
+      close(shm_i);
+
+      if ( MAP_FAILED == (void*)byt_y ) {
+        fprintf(stderr, "mars: done: mmap(%" PRIu64 ") failed: %s\r\n",
+                        len_d, strerror(errno));
+        shm_unlink(nam_c);
+        c3_free(nam_c);
+        mar_u->pla_u.nam_c = 0;
+        mar_u->sat_e = u3_mars_work_e;
+        return c3n;
+      }
+
+      //  cue the jammed noun directly from the shm mapping
+      //
+      u3_weak jar = u3s_cue_xeno_with(mar_u->sil_u, len_d, byt_y);
+
+      //  unmap and unlink before executing — frees the shm memory
+      //
+      munmap((void*)byt_y, len_d);
+      shm_unlink(nam_c);
+      c3_free(nam_c);
+      mar_u->pla_u.nam_c = 0;
+
+      //  the cue dictionary grew proportionally to the payload size.
+      //  u3s_cue_xeno_with wipes entries but retains bucket memory.
+      //  reset to a fresh small dictionary to avoid permanently holding
+      //  gigabytes of heap after a large plea.
+      //
+      u3s_cue_xeno_done(mar_u->sil_u);
+      mar_u->sil_u = u3s_cue_xeno_init();
+
+      mar_u->sat_e = u3_mars_work_e;
+
+      if ( u3_none == jar ) {
+        fprintf(stderr, "mars: done: cue failed\r\n");
+        return c3n;
+      }
+
+      //  execute the poke
+      //
+      return _mars_work(mar_u, jar);
     } break;
   }
 
@@ -901,7 +1050,9 @@ u3_mars_kick(void* ram_u, c3_d len_d, c3_y* hun_y)
 
   //  XX optimize for stateless tasks w/ peek-next
   //
-  if ( u3_mars_work_e == mar_u->sat_e ) {
+  if (  (u3_mars_work_e == mar_u->sat_e)
+     || (u3_mars_plea_e == mar_u->sat_e) )
+  {
     u3_weak jar = u3s_cue_xeno_with(mar_u->sil_u, len_d, hun_y);
 
     //  parse errors are fatal

@@ -450,7 +450,8 @@
           u3_writ_peek = 1,
           u3_writ_live = 2,
           u3_writ_exit = 3,
-          u3_writ_quiz = 4
+          u3_writ_quiz = 4,
+          u3_writ_plea = 5
         } u3_writ_type;
 
       /* u3_writ: ipc message from urth to mars
@@ -469,6 +470,15 @@
               void*        ptr_v;               //    driver
               void (*qiz_f)(c3_m, void*, u3_noun);  //  callback
             } qiz_u;                                //
+            struct {                            //  plea:
+              c3_d         len_d;               //    requested byte length
+              u3_ovum*     egg_u;               //    origin ovum (for poke response)
+              void*        ptr_v;               //    context pointer
+              void       (*fil_f)(void*,        //    fill callback
+                                  c3_c*,        //      shm name
+                                  c3_y*,        //      shm mapped pointer
+                                  c3_d);        //      shm byte length
+            } pla_u;                            //
           };
         } u3_writ;
 
@@ -1040,6 +1050,24 @@
       */
         void
         u3_lord_peek(u3_lord* god_u, u3_pico* pic_u);
+
+      /* u3_lord_plea(): send a large poke via shared memory.
+      **
+      **   sends [%plea len] to mars.  mars creates a shm region and
+      **   responds with [%plea nam len].  urth opens the shm, calls
+      **   [fil_f] to fill it with jammed poke data, then sends
+      **   [%done ~].  mars cues and executes the poke; the response
+      **   is matched against the queued poke writ carrying [egg_u].
+      */
+        void
+        u3_lord_plea(u3_lord* god_u,
+                     u3_ovum* egg_u,
+                     c3_d     len_d,
+                     void*    ptr_v,
+                     void   (*fil_f)(void*,
+                                     c3_c*,
+                                     c3_y*,
+                                     c3_d));
 
     /**  Filesystem (async).
     **/

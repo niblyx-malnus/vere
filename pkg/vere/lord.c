@@ -5,8 +5,12 @@
 #include "noun.h"
 #include "ur/ur.h"
 
+#include <sys/mman.h>
+
 #undef LORD_TRACE_JAM
 #undef LORD_TRACE_CUE
+
+static void _lord_send(u3_lord* god_u, u3_noun jar);
 
 /*
 |%
@@ -27,6 +31,8 @@
               [%quic ~]
       ==  ==
       [%sync %save ~]
+      [%plea len=@]
+      [%done ~]
   ==
 ::  +gift: from mars to urth
 ::
@@ -42,6 +48,7 @@
       ==  ==
       [%ripe [pro=%2 kel=wynn] [who=@p fake=?] eve=@ mug=@]
       [%sync eve=@ mug=@]
+      [%plea nam=@t len=@]
   ==
 --
 */
@@ -156,6 +163,7 @@ _lord_writ_str(u3_writ_type typ_e)
     case u3_writ_live: return "live";
     case u3_writ_exit: return "exit";
     case u3_writ_quiz: return "quiz";
+    case u3_writ_plea: return "plea";
   }
 }
 
@@ -403,6 +411,116 @@ _lord_plea_quiz(u3_lord* god_u, u3_noun dat)
   wit_u->qiz_u.qiz_f(wit_u->qiz_u.qiz_m, wit_u->qiz_u.ptr_v, dat);
 }
 
+/* _lord_plea_plea(): hear mars %plea response (shm region ready).
+**
+**   mars has created a shm object and sent back [nam len]:
+**     nam: shm name (cord)
+**     len: byte length of region
+**
+**   we open the same shm, call the fill callback (which writes the
+**   jammed poke), then convert the queued plea writ into a poke writ
+**   in-place so the eventual [%poke ...] response matches normally,
+**   then tell mars to proceed by sending [%done ~].
+*/
+static void
+_lord_plea_plea(u3_lord* god_u, u3_noun dat)
+{
+  //  peek at the front writ — do NOT dequeue it.
+  //  after fill we convert it to u3_writ_poke so the %poke response
+  //  from mars can be matched by _lord_plea_work.
+  //
+  u3_writ* wit_u = god_u->ext_u;
+
+  if ( !wit_u ) {
+    fprintf(stderr, "lord: plea: missing writ\r\n");
+    return _lord_plea_foul(god_u, c3__plea, dat);
+  }
+
+  if ( u3_writ_plea != wit_u->typ_e ) {
+    fprintf(stderr, "lord: plea: unexpected %%%s, expected %%plea\r\n",
+                    _lord_writ_str(wit_u->typ_e));
+    return _lord_plea_foul(god_u, c3__plea, dat);
+  }
+
+  u3_noun nam, len;
+
+  if ( c3n == u3r_cell(dat, &nam, &len) ) {
+    return _lord_plea_foul(god_u, c3__plea, dat);
+  }
+
+  //  extract shm name and length
+  //
+  c3_c* nam_c = u3r_string(nam);
+  c3_d  len_d;
+
+  if (  (c3n == u3r_safe_chub(len, &len_d))
+     || !nam_c )
+  {
+    c3_free(nam_c);
+    return _lord_plea_foul(god_u, c3__plea, dat);
+  }
+
+  //  open the shared memory region from urth side
+  //
+  {
+    c3_i shm_i = shm_open(nam_c, O_RDWR, 0600);
+
+    if ( -1 == shm_i ) {
+      fprintf(stderr, "lord: plea: shm_open(%s) failed: %s\r\n",
+                      nam_c, strerror(errno));
+      c3_free(nam_c);
+      _lord_bail(god_u);
+      return;
+    }
+
+    //  mmap the shared memory region
+    //
+    void* ptr_v = mmap(0, len_d, PROT_READ | PROT_WRITE,
+                        MAP_SHARED, shm_i, 0);
+    close(shm_i);
+
+    if ( MAP_FAILED == ptr_v ) {
+      fprintf(stderr, "lord: plea: mmap(%s, %" PRIu64 ") failed: %s\r\n",
+                      nam_c, len_d, strerror(errno));
+      c3_free(nam_c);
+      _lord_bail(god_u);
+      return;
+    }
+
+    //  invoke the fill callback — urth writes jammed poke data
+    //
+    wit_u->pla_u.fil_f(wit_u->pla_u.ptr_v,
+                        nam_c,
+                        (c3_y*)ptr_v,
+                        len_d);
+
+    //  unmap our view — mars owns the shm region
+    //
+    munmap(ptr_v, len_d);
+  }
+
+  //  convert plea writ to poke writ in-place.
+  //  this must happen before sending %done so that when mars replies
+  //  with [%poke ...], _lord_plea_work can match it against this writ.
+  //  job was already freed (early release to reclaim loom memory), so
+  //  store 0 (direct atom, safe to u3z).
+  //
+  {
+    u3_ovum* egg_u = wit_u->pla_u.egg_u;
+
+    wit_u->typ_e       = u3_writ_poke;
+    wit_u->wok_u.egg_u = egg_u;
+    wit_u->wok_u.job   = 0;
+  }
+
+  //  tell mars we're done filling; it can now cue and execute the poke
+  //
+  _lord_send(god_u, u3nc(c3__done, u3_nul));
+
+  c3_free(nam_c);
+  u3z(dat);
+}
+
 /* _lord_work_spin(): update spinner if more work is in progress.
  */
  static void
@@ -571,7 +689,11 @@ _lord_on_plea(void* ptr_v, c3_d len_d, c3_y* byt_y)
 
     case c3__quiz: {
       _lord_plea_quiz(god_u, u3k(dat));
-    }
+    } break;
+
+    case c3__plea: {
+      _lord_plea_plea(god_u, u3k(dat));
+    } break;
   }
 
   u3z(jar);
@@ -636,6 +758,10 @@ _lord_writ_make(u3_lord* god_u, u3_writ* wit_u)
 
     case u3_writ_exit: {
       msg = u3nc(c3__exit, u3_nul);
+    } break;
+
+    case u3_writ_plea: {
+      msg = u3nc(c3__plea, u3i_chub(wit_u->pla_u.len_d));
     } break;
   }
 
@@ -807,6 +933,41 @@ u3_lord_quiz(u3_lord* god_u,
   wit_u->qiz_u.qiz_f = qiz_f;
 
   _lord_send(god_u, u3nt(c3__quiz, qiz_m, u3_nul));
+}
+
+/* u3_lord_plea(): send a large poke via shared memory.
+**
+**   queues a plea writ carrying [egg_u] and [job], then sends
+**   [%plea len] to mars.  mars creates a shm region and replies
+**   with [%plea nam len].  urth opens the shm, calls [fil_f] to
+**   write the jammed poke, then converts the writ to u3_writ_poke
+**   and sends [%done ~].  the eventual [%poke ...] response is
+**   matched against the now-poke writ in the normal way.
+*/
+void
+u3_lord_plea(u3_lord* god_u,
+             u3_ovum* egg_u,
+             c3_d     len_d,
+             void*    ptr_v,
+             void   (*fil_f)(void*, c3_c*, c3_y*, c3_d))
+{
+  u3_writ* wit_u = _lord_writ_new(god_u);
+  wit_u->typ_e       = u3_writ_plea;
+  wit_u->pla_u.len_d = len_d;
+  wit_u->pla_u.egg_u = egg_u;
+  wit_u->pla_u.ptr_v = ptr_v;
+  wit_u->pla_u.fil_f = fil_f;
+
+  //  start spinner while waiting for shm round-trip
+  //
+  if ( c3n == god_u->pin_o ) {
+    god_u->cb_u.spin_f(god_u->cb_u.ptr_v,
+                       egg_u->pin_u.lab,
+                       egg_u->pin_u.del_o);
+    god_u->pin_o = c3y;
+  }
+
+  _lord_send(god_u, _lord_writ_make(god_u, wit_u));
 }
 
 /* u3_lord_exit(): shutdown gracefully.

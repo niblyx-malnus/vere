@@ -917,6 +917,7 @@
 #   define c3__plat   c3_s4('p','l','a','t')
 #   define c3__play   c3_s4('p','l','a','y')
 #   define c3__plaz   c3_s4('p','l','a','z')
+#   define c3__plea   c3_s4('p','l','e','a')
 #   define c3__plem   c3_s4('p','l','e','m')
 #   define c3__plet   c3_s4('p','l','e','t')
 #   define c3__plic   c3_s4('p','l','i','c')

@@ -1134,6 +1134,33 @@ _unix_update_node(u3_unix* unx_u, u3_unod* nod_u)
   }
 }
 
+/* _unix_plea_ctx: context for shm fill callback.
+*/
+  typedef struct {
+    c3_y*  byt_y;  //  jammed bytes
+    c3_d   len_d;  //  byte length
+  } _unix_plea_ctx;
+
+//  256 MiB threshold for shared memory path
+//
+#define _UNIX_PLEA_THRESHOLD  (256ULL << 20)
+
+/* _unix_plea_fill(): fill callback for u3_lord_plea.
+**
+**   copies pre-jammed bytes into the shared memory region.
+*/
+static void
+_unix_plea_fill(void* ptr_v, c3_c* nam_c, c3_y* shm_y, c3_d len_d)
+{
+  _unix_plea_ctx* ctx_u = (_unix_plea_ctx*)ptr_v;
+
+  c3_d cop_d = (ctx_u->len_d < len_d) ? ctx_u->len_d : len_d;
+  memcpy(shm_y, ctx_u->byt_y, cop_d);
+
+  c3_free(ctx_u->byt_y);
+  c3_free(ctx_u);
+}
+
 /* _unix_update_mount(): update mount point
 */
 static void
@@ -1155,7 +1182,59 @@ _unix_update_mount(u3_unix* unx_u, u3_umon* mon_u, u3_noun all)
       u3_noun cad = u3nq(c3__into, _unix_string_to_knot(mon_u->nam_c), all,
                          can);
 
-      u3_auto_plan(&unx_u->car_u, u3_ovum_init(0, c3__c, wir, cad));
+      //  build ovum for response routing.
+      //  egg_u->wir and egg_u->cad hold refs into the loom noun tree.
+      //
+      u3_ovum* egg_u = u3_ovum_init(0, c3__c, u3k(wir), u3k(cad));
+
+      //  msg = [%poke 0 [[%c wir] cad]]: the full message mars expects
+      //
+      u3_noun msg = u3nt(c3__poke, 0,
+                         u3nc(u3nc(c3__c, u3k(wir)), u3k(cad)));
+
+      //  jam to get serialized size
+      //
+      c3_d  len_d;
+      c3_y* byt_y;
+      u3s_jam_xeno(msg, &len_d, &byt_y);
+      u3z(msg);   //  drops all loom refs held by msg (wir, cad still live via egg_u)
+
+      if ( len_d > _UNIX_PLEA_THRESHOLD ) {
+        u3l_log("unix: commit %" PRIu64 " bytes, using shared memory",
+                len_d);
+
+        //  shared memory path: send via u3_lord_plea.
+        //  egg_u carries the ovum for %poke response routing.
+        //  set car_u so u3_auto_done/bail can log correctly.
+        //
+        egg_u->car_u = &unx_u->car_u;
+        u3_auto_work(egg_u);
+
+        //  free cad early: the data is now in byt_y (C heap).
+        //  cad (which carries the 2 GiB file atom) stays on the loom
+        //  until egg_u is freed after the serf responds — drop it now
+        //  to reclaim loom memory while the round-trip is in flight.
+        //
+        u3z(egg_u->cad);
+        egg_u->cad = u3_nul;
+
+        _unix_plea_ctx* ctx_u = c3_malloc(sizeof(*ctx_u));
+        ctx_u->byt_y = byt_y;
+        ctx_u->len_d = len_d;
+
+        u3_lord* god_u = unx_u->car_u.pir_u->god_u;
+        u3_lord_plea(god_u, egg_u, len_d, ctx_u, _unix_plea_fill);
+
+        u3z(wir);
+        u3z(cad);
+      }
+      else {
+        //  normal path: enqueue as ovum
+        //
+        c3_free(byt_y);
+        u3_ovum_free(egg_u);
+        u3_auto_plan(&unx_u->car_u, u3_ovum_init(0, c3__c, wir, cad));
+      }
     }
   }
 }

@@ -45,12 +45,17 @@
         enum {                            //  state
           u3_mars_work_e = 0,             //    working
           u3_mars_save_e = 1,             //    snapshotting
-          u3_mars_exit_e = 2              //    exiting
+          u3_mars_exit_e = 2,             //    exiting
+          u3_mars_plea_e = 3              //    awaiting %done for plea
         } sat_e;                          //
         struct {                          //  response queue
           u3_gift* ent_u;                 //    entry
           u3_gift* ext_u;                 //    exit
         } gif_u;                          //
+        struct {                          //  pending plea state
+          c3_c*  nam_c;                   //    shm name
+          c3_d   len_d;                   //    byte length
+        } pla_u;                          //
         void  (*xit_f)(void);             //  exit callback
       } u3_mars;
 
