@@ -2104,6 +2104,40 @@ u3a_loom_sane(void)
 /*  _shm_is_cat(): true if a c3_d noun value is a direct atom  */
 #define _shm_is_cat(v)    (0 == ((v) & 0x8000000000000000ULL))
 
+/*  _shm_dict_init(): initialize [dict] pre-sized for [est_d] estimated nodes.
+**
+**  picks the smallest fibonacci pair such that the allocated bucket count
+**  (prev + size = next fib) holds [est_d] entries at ur_pail_max load.
+**  this avoids costly resize generations for large nouns.
+*/
+static void
+_shm_dict_init(ur_dict64_t* dict, c3_d est_d)
+{
+  static const struct { c3_d prev; c3_d size; } fib_pairs[] = {
+    { ur_fib27, ur_fib28 },   //  next = 514,229   ~  5M entries
+    { ur_fib28, ur_fib29 },   //  next = 832,040   ~  8M entries
+    { ur_fib29, ur_fib30 },   //  next = 1,346,269 ~ 13M entries
+    { ur_fib30, ur_fib31 },   //  next = 2,178,309 ~ 21M entries
+    { ur_fib31, ur_fib32 },   //  next = 3,524,578 ~ 35M entries
+    { ur_fib32, ur_fib33 },   //  next = 5,702,887 ~ 57M entries
+    { ur_fib33, ur_fib34 },   //  next = 9,227,465 ~ 92M entries
+    { ur_fib34, ur_fib35 },   //  next = 14,930,352 ~ 149M entries
+    { ur_fib35, ur_fib36 },   //  next = 24,157,817 ~ 241M entries
+  };
+  static const c3_w pair_count = sizeof(fib_pairs) / sizeof(fib_pairs[0]);
+
+  /*  est_d entries / ur_pail_max entries per bucket, rounded up  */
+  c3_d need_d = (est_d + ur_pail_max - 1) / ur_pail_max;
+
+  c3_w i;
+  for ( i = 0; i < pair_count - 1; i++ ) {
+    c3_d next = fib_pairs[i].prev + fib_pairs[i].size;
+    if ( next >= need_d ) break;
+  }
+
+  ur_dict64_grow(NULL, dict, fib_pairs[i].prev, fib_pairs[i].size);
+}
+
 /*
 **  DFS write stack frame for u3a_noun_to_shm()
 **
@@ -2243,11 +2277,10 @@ u3a_noun_to_shm(u3_noun som, c3_y* shm_y, c3_d cap_d)
 
   /*  old_to_shm: loom word offset → shm byte offset in data section
   **
-  **  sentinel value 0xffffffffffffffff indicates "in-progress" (cell whose
-  **  children are being written).  only valid offsets are stored finally.
+  **  pre-size for estimated node count: dat_cap / smallest-node-size
   */
   ur_dict64_t old_to_shm = {0};
-  ur_dict64_grow(NULL, &old_to_shm, ur_fib27, ur_fib28);
+  _shm_dict_init(&old_to_shm, dat_cap / _SHM_CELL_SIZE);
 
   c3_w          stk_cap = 256;
   c3_w          stk_len = 0;
@@ -2382,9 +2415,11 @@ u3a_noun_from_shm(const c3_y* shm_y, c3_d len_d)
   **
   **  counts fit in c3_d; loom nouns are also c3_d (u3_noun = uint64_t).
   **  the overwrite is safe because children are always written before parents.
+  **
+  **  pre-sized from dat_d to avoid expensive resize generations.
   */
   ur_dict64_t dict = {0};
-  ur_dict64_grow(NULL, &dict, ur_fib27, ur_fib28);
+  _shm_dict_init(&dict, dat_d / _SHM_CELL_SIZE);
 
   /*  phase 1: count references per shm offset  */
 

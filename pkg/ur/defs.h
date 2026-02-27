@@ -21,8 +21,14 @@ typedef uint8_t  ur_bool_t;
 #define ur_fib12         144
 #define ur_fib27      196418
 #define ur_fib28      317811
+#define ur_fib29      514229
+#define ur_fib30      832040
+#define ur_fib31     1346269
+#define ur_fib32     2178309
 #define ur_fib33     3524578
 #define ur_fib34     5702887
+#define ur_fib35     9227465
+#define ur_fib36    14930352
 
 /*
 **  ur direct max
