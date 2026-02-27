@@ -928,4 +928,33 @@ u3a_dash(void);
           void
           u3a_loom_sane(void);
 
+        /* u3a_noun_shm_size(): compute the shm byte length needed to transfer [som].
+        **
+        **   returns the number of bytes u3a_noun_to_shm() will write, including
+        **   the 16-byte header.  [som] must be a home-road noun (not junior).
+        */
+          c3_d
+          u3a_noun_shm_size(u3_noun som);
+
+        /* u3a_noun_to_shm(): serialize noun [som] into shm buffer [shm_y].
+        **
+        **   [shm_y] must have at least u3a_noun_shm_size(som) bytes available.
+        **   writes a raw loom-word representation with a 16-byte header:
+        **     [8 bytes root_noun][8 bytes data_len][data_len bytes allocations]
+        **   indirect pointer fields use shm-relative byte offsets.
+        **   direct atoms are unchanged.
+        **   returns bytes written (same as u3a_noun_shm_size).
+        */
+          c3_d
+          u3a_noun_to_shm(u3_noun som, c3_y* shm_y, c3_d cap_d);
+
+        /* u3a_noun_from_shm(): deserialize shm buffer [shm_y] onto the loom.
+        **
+        **   reads the format written by u3a_noun_to_shm().  allocates each
+        **   noun node on the home road.  returns the root noun, or u3_none
+        **   on failure.  [len_d] is the total byte length (header + data).
+        */
+          u3_weak
+          u3a_noun_from_shm(const c3_y* shm_y, c3_d len_d);
+
 #endif /* ifndef U3_ALLOCATE_H */

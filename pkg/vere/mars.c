@@ -843,9 +843,9 @@ _mars_work(u3_mars* mar_u, u3_noun jar)
         return c3n;
       }
 
-      //  cue the jammed noun directly from the shm mapping
+      //  deserialize the raw loom noun directly from the shm mapping
       //
-      u3_weak jar = u3s_cue_xeno_with(mar_u->sil_u, len_d, byt_y);
+      u3_weak jar = u3a_noun_from_shm(byt_y, len_d);
 
       //  unmap and unlink before executing — frees the shm memory
       //
@@ -854,18 +854,10 @@ _mars_work(u3_mars* mar_u, u3_noun jar)
       c3_free(nam_c);
       mar_u->pla_u.nam_c = 0;
 
-      //  the cue dictionary grew proportionally to the payload size.
-      //  u3s_cue_xeno_with wipes entries but retains bucket memory.
-      //  reset to a fresh small dictionary to avoid permanently holding
-      //  gigabytes of heap after a large plea.
-      //
-      u3s_cue_xeno_done(mar_u->sil_u);
-      mar_u->sil_u = u3s_cue_xeno_init();
-
       mar_u->sat_e = u3_mars_work_e;
 
       if ( u3_none == jar ) {
-        fprintf(stderr, "mars: done: cue failed\r\n");
+        fprintf(stderr, "mars: done: from_shm failed\r\n");
         return c3n;
       }
 

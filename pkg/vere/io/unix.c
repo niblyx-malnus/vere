@@ -1137,8 +1137,7 @@ _unix_update_node(u3_unix* unx_u, u3_unod* nod_u)
 /* _unix_plea_ctx: context for shm fill callback.
 */
   typedef struct {
-    c3_y*  byt_y;  //  jammed bytes
-    c3_d   len_d;  //  byte length
+    u3_noun msg;   //  loom noun to transfer
   } _unix_plea_ctx;
 
 //  256 MiB threshold for shared memory path
@@ -1147,17 +1146,15 @@ _unix_update_node(u3_unix* unx_u, u3_unod* nod_u)
 
 /* _unix_plea_fill(): fill callback for u3_lord_plea.
 **
-**   copies pre-jammed bytes into the shared memory region.
+**   copies raw loom noun bytes into the shared memory region.
 */
 static void
 _unix_plea_fill(void* ptr_v, c3_c* nam_c, c3_y* shm_y, c3_d len_d)
 {
   _unix_plea_ctx* ctx_u = (_unix_plea_ctx*)ptr_v;
 
-  c3_d cop_d = (ctx_u->len_d < len_d) ? ctx_u->len_d : len_d;
-  memcpy(shm_y, ctx_u->byt_y, cop_d);
-
-  c3_free(ctx_u->byt_y);
+  u3a_noun_to_shm(ctx_u->msg, shm_y, len_d);
+  u3z(ctx_u->msg);
   c3_free(ctx_u);
 }
 
@@ -1192,12 +1189,9 @@ _unix_update_mount(u3_unix* unx_u, u3_umon* mon_u, u3_noun all)
       u3_noun msg = u3nt(c3__poke, 0,
                          u3nc(u3nc(c3__c, u3k(wir)), u3k(cad)));
 
-      //  jam to get serialized size
+      //  compute shm size for raw loom noun transfer
       //
-      c3_d  len_d;
-      c3_y* byt_y;
-      u3s_jam_xeno(msg, &len_d, &byt_y);
-      u3z(msg);   //  drops all loom refs held by msg (wir, cad still live via egg_u)
+      c3_d  len_d = u3a_noun_shm_size(msg);
 
       if ( len_d > _UNIX_PLEA_THRESHOLD ) {
         u3l_log("unix: commit %" PRIu64 " bytes, using shared memory",
@@ -1210,17 +1204,11 @@ _unix_update_mount(u3_unix* unx_u, u3_umon* mon_u, u3_noun all)
         egg_u->car_u = &unx_u->car_u;
         u3_auto_work(egg_u);
 
-        //  free cad early: the data is now in byt_y (C heap).
-        //  cad (which carries the 2 GiB file atom) stays on the loom
-        //  until egg_u is freed after the serf responds — drop it now
-        //  to reclaim loom memory while the round-trip is in flight.
+        //  store msg in fill ctx; fill callback writes raw loom noun into shm
+        //  and then u3z(msg), dropping the extra wir/cad refs held by msg.
         //
-        u3z(egg_u->cad);
-        egg_u->cad = u3_nul;
-
         _unix_plea_ctx* ctx_u = c3_malloc(sizeof(*ctx_u));
-        ctx_u->byt_y = byt_y;
-        ctx_u->len_d = len_d;
+        ctx_u->msg = msg;
 
         u3_lord* god_u = unx_u->car_u.pir_u->god_u;
         u3_lord_plea(god_u, egg_u, len_d, ctx_u, _unix_plea_fill);
@@ -1231,7 +1219,7 @@ _unix_update_mount(u3_unix* unx_u, u3_umon* mon_u, u3_noun all)
       else {
         //  normal path: enqueue as ovum
         //
-        c3_free(byt_y);
+        u3z(msg);
         u3_ovum_free(egg_u);
         u3_auto_plan(&unx_u->car_u, u3_ovum_init(0, c3__c, wir, cad));
       }

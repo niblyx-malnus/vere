@@ -10,6 +10,9 @@
 #include "trace.h"
 #include "vortex.h"
 
+#include "ur/ur.h"
+#include <string.h>
+
 #include "palloc.c"
 
 u3_road* u3a_Road;
@@ -2052,4 +2055,478 @@ u3a_string(u3_atom a)
 void
 u3a_loom_sane(void)
 {
+}
+
+/*
+**  raw loom noun transfer via shared memory
+**
+**  format written by u3a_noun_to_shm() / read by u3a_noun_from_shm():
+**
+**    [8 bytes c3_d] root_noun   -- root noun value in shm-offset space
+**    [8 bytes c3_d] data_len    -- byte length of data section
+**    [data_len bytes]           -- allocations in DFS post-order
+**
+**  all allocations in the data section are written in post-order: children
+**  appear before parents.  the mars side scans linearly, building a map
+**  from shm-byte-offset to newly-allocated loom noun, so cells always find
+**  their hed/tel already allocated when they are encountered.
+**
+**  each allocation in the data section:
+**
+**    atom (first c3_d > 0):
+**      [c3_d len_w]         -- data word count (>0 distinguishes from cell)
+**      [c3_h mug_h]
+**      [c3_h _pad]
+**      [c3_d buf_w[0..len_w-1]]
+**      total: (2 + len_w) * 8 bytes
+**
+**    cell (first c3_d == 0):
+**      [c3_d 0]             -- cell marker
+**      [c3_h mug_h]
+**      [c3_h _pad]
+**      [c3_d hed]           -- head noun in shm-offset space
+**      [c3_d tel]           -- tail noun in shm-offset space
+**      total: 4 * 8 = 32 bytes
+**
+**  "shm-offset space" encoding for a noun value:
+**    direct atom (top bit 0): value unchanged
+**    indirect atom (pug):  (byte_off_in_data) | 0x8000000000000000ULL
+**    cell (pom):           (byte_off_in_data) | 0xc000000000000000ULL
+*/
+
+#define _SHM_HDR_SIZE   16ULL   //  header: root_noun + data_len
+#define _SHM_CELL_SIZE  32ULL   //  cell entry size in bytes
+#define _SHM_ATOM_HDR   16ULL   //  atom header: len_w(8) + mug_h(4) + pad(4)
+
+/*  _shm_loom_tag(): extract top 2 bits of a noun (the tag)  */
+#define _shm_loom_tag(s)  ((c3_d)(s) & 0xc000000000000000ULL)
+
+/*  _shm_is_cat(): true if a c3_d noun value is a direct atom  */
+#define _shm_is_cat(v)    (0 == ((v) & 0x8000000000000000ULL))
+
+/*
+**  DFS write stack frame for u3a_noun_to_shm()
+**
+**  phase == 0: first visit to this node (children not yet written)
+**  phase == 1: second visit (children written, ready to write this cell)
+*/
+typedef struct {
+  u3_noun som;    //  the noun
+  c3_y    phase;  //  0 = first visit, 1 = write cell
+} _shm_frame_t;
+
+/*  _shm_write_atom(): write an atom entry to dat_y at dat_off.
+**  returns number of bytes written.
+*/
+static c3_d
+_shm_write_atom(c3_y* dat_y, c3_d dat_off, u3a_atom* vat_u)
+{
+  c3_d  siz_d = _SHM_ATOM_HDR + (c3_d)vat_u->len_w * sizeof(c3_d);
+  c3_d* p_d   = (c3_d*)(dat_y + dat_off);
+  *p_d++ = (c3_d)vat_u->len_w;
+  c3_h* p_h = (c3_h*)p_d;
+  *p_h++ = vat_u->mug_h;
+  *p_h++ = 0;
+  c3_d* data_d = (c3_d*)p_h;
+  for ( c3_d i = 0; i < vat_u->len_w; i++ ) {
+    data_d[i] = (c3_d)vat_u->buf_w[i];
+  }
+  return siz_d;
+}
+
+/*  _shm_write_cell(): write a cell entry to dat_y at dat_off.
+**  hed_s and tel_s are the hed/tel nouns in shm-offset space.
+**  returns number of bytes written (_SHM_CELL_SIZE).
+*/
+static c3_d
+_shm_write_cell(c3_y* dat_y, c3_d dat_off, c3_h mug_h, c3_d hed_s, c3_d tel_s)
+{
+  c3_d* p_d = (c3_d*)(dat_y + dat_off);
+  *p_d++ = 0;       //  cell marker
+  c3_h* p_h = (c3_h*)p_d;
+  *p_h++ = mug_h;
+  *p_h++ = 0;       //  pad
+  c3_d* fields_d = (c3_d*)p_h;
+  fields_d[0] = hed_s;
+  fields_d[1] = tel_s;
+  return _SHM_CELL_SIZE;
+}
+
+/*  _shm_to_shm_off(): convert a loom noun to shm-offset-space.
+**  looks up indirect nouns in old_to_shm.  direct atoms are unchanged.
+*/
+static c3_d
+_shm_to_shm_off(u3_noun som, ur_dict64_t* old_to_shm)
+{
+  if ( c3y == u3a_is_cat(som) ) {
+    return (c3_d)som;
+  }
+  c3_d shm_off;
+  c3_d loom_off = (c3_d)u3a_to_off(som);
+  if ( !ur_dict64_get(NULL, old_to_shm, (ur_nref)loom_off, &shm_off) ) {
+    u3_assert(!"shm: _shm_to_shm_off: missing entry");
+  }
+  return shm_off | _shm_loom_tag(som);
+}
+
+/*  u3a_noun_shm_size(): compute shm byte length needed to transfer [som].
+**
+**  does a single DFS pass counting bytes needed.  uses a ur_dict64_t to
+**  handle DAG sharing (each allocation counted exactly once).
+*/
+c3_d
+u3a_noun_shm_size(u3_noun som)
+{
+  c3_d dat_d = 0;
+
+  ur_dict64_t seen = {0};
+  ur_dict64_grow(NULL, &seen, ur_fib27, ur_fib28);
+
+  c3_w     stk_cap = 256;
+  c3_w     stk_len = 0;
+  u3_noun* stk_u   = (u3_noun*)c3_malloc(stk_cap * sizeof(u3_noun));
+  stk_u[stk_len++] = som;
+
+  while ( stk_len > 0 ) {
+    u3_noun cur = stk_u[--stk_len];
+
+    if ( c3y == u3a_is_cat(cur) ) {
+      continue;
+    }
+
+    c3_d off = (c3_d)u3a_to_off(cur);
+    c3_d dummy;
+    if ( ur_dict64_get(NULL, &seen, (ur_nref)off, &dummy) ) {
+      continue;  //  already counted (DAG sharing)
+    }
+    ur_dict64_put(NULL, &seen, (ur_nref)off, 1);
+
+    if ( c3y == u3a_is_atom(cur) ) {
+      u3a_atom* vat_u = (u3a_atom*)u3a_to_ptr(cur);
+      dat_d += _SHM_ATOM_HDR + (c3_d)vat_u->len_w * sizeof(c3_d);
+    }
+    else {
+      u3a_cell* cel_u = (u3a_cell*)u3a_to_ptr(cur);
+      dat_d += _SHM_CELL_SIZE;
+      if ( stk_len + 2 > stk_cap ) {
+        stk_cap *= 2;
+        stk_u = (u3_noun*)c3_realloc(stk_u, stk_cap * sizeof(u3_noun));
+      }
+      stk_u[stk_len++] = cel_u->tel;
+      stk_u[stk_len++] = cel_u->hed;
+    }
+  }
+
+  c3_free(stk_u);
+  ur_dict_free((ur_dict_t*)&seen);
+  return _SHM_HDR_SIZE + dat_d;
+}
+
+/*  u3a_noun_to_shm(): serialize noun [som] into shm buffer [shm_y].
+**
+**  traverses the noun tree DFS, writing allocations in post-order so
+**  that children appear before parents.  returns bytes written.
+**
+**  the explicit DFS stack uses two passes per cell:
+**    phase 0: first visit — mark as in-progress (sentinel), push phase-1
+**             frame for later, then push children
+**    phase 1: children written — write cell entry, update dict
+**
+**  atoms are written immediately on first (and only) visit.
+*/
+c3_d
+u3a_noun_to_shm(u3_noun som, c3_y* shm_y, c3_d cap_d)
+{
+  c3_d dat_off  = 0;
+  c3_y* dat_y   = shm_y + _SHM_HDR_SIZE;
+  c3_d  dat_cap = (cap_d >= _SHM_HDR_SIZE) ? (cap_d - _SHM_HDR_SIZE) : 0;
+
+  /*  old_to_shm: loom word offset → shm byte offset in data section
+  **
+  **  sentinel value 0xffffffffffffffff indicates "in-progress" (cell whose
+  **  children are being written).  only valid offsets are stored finally.
+  */
+  ur_dict64_t old_to_shm = {0};
+  ur_dict64_grow(NULL, &old_to_shm, ur_fib27, ur_fib28);
+
+  c3_w          stk_cap = 256;
+  c3_w          stk_len = 0;
+  _shm_frame_t* stk_u   = (_shm_frame_t*)c3_malloc(stk_cap * sizeof(_shm_frame_t));
+
+  stk_u[stk_len++] = (_shm_frame_t){ .som = som, .phase = 0 };
+
+  while ( stk_len > 0 ) {
+    _shm_frame_t frm = stk_u[--stk_len];  //  copy frame (stack may realloc)
+    u3_noun       cur = frm.som;
+
+    if ( c3y == u3a_is_cat(cur) ) {
+      continue;  //  direct atom: no shm entry needed
+    }
+
+    c3_d off = (c3_d)u3a_to_off(cur);
+    c3_d dummy;
+
+    if ( 0 == frm.phase ) {
+      /*  first visit  */
+      if ( ur_dict64_get(NULL, &old_to_shm, (ur_nref)off, &dummy) ) {
+        continue;  //  already written or in-progress (DAG sharing)
+      }
+
+      if ( c3y == u3a_is_atom(cur) ) {
+        u3a_atom* vat_u = (u3a_atom*)u3a_to_ptr(cur);
+        c3_d      siz_d = _SHM_ATOM_HDR + (c3_d)vat_u->len_w * sizeof(c3_d);
+        u3_assert(dat_off + siz_d <= dat_cap);
+        c3_d entry_off = dat_off;
+        dat_off += _shm_write_atom(dat_y, dat_off, vat_u);
+        ur_dict64_put(NULL, &old_to_shm, (ur_nref)off, entry_off);
+      }
+      else {
+        u3a_cell* cel_u = (u3a_cell*)u3a_to_ptr(cur);
+
+        /*  mark as in-progress so we don't process it twice from DAG  */
+        ur_dict64_put(NULL, &old_to_shm, (ur_nref)off, 0xffffffffffffffffULL);
+
+        /*  push phase-1 frame (will write cell after children)  */
+        /*  then push children (processed before phase-1 frame)  */
+        if ( stk_len + 3 > stk_cap ) {
+          stk_cap *= 2;
+          stk_u = (_shm_frame_t*)c3_realloc(stk_u, stk_cap * sizeof(_shm_frame_t));
+        }
+        stk_u[stk_len++] = (_shm_frame_t){ .som = cur,       .phase = 1 };
+        stk_u[stk_len++] = (_shm_frame_t){ .som = cel_u->tel, .phase = 0 };
+        stk_u[stk_len++] = (_shm_frame_t){ .som = cel_u->hed, .phase = 0 };
+      }
+    }
+    else {
+      /*  phase 1: children have been written, write the cell  */
+      u3a_cell* cel_u = (u3a_cell*)u3a_to_ptr(cur);
+      u3_assert(dat_off + _SHM_CELL_SIZE <= dat_cap);
+      c3_d entry_off = dat_off;
+      c3_d hed_s = _shm_to_shm_off(cel_u->hed, &old_to_shm);
+      c3_d tel_s = _shm_to_shm_off(cel_u->tel, &old_to_shm);
+      dat_off += _shm_write_cell(dat_y, dat_off, cel_u->mug_h, hed_s, tel_s);
+      ur_dict64_put(NULL, &old_to_shm, (ur_nref)off, entry_off);
+    }
+  }
+
+  c3_free(stk_u);
+
+  /*  root noun in shm-offset space  */
+  c3_d root_s = _shm_to_shm_off(som, &old_to_shm);
+  ur_dict_free((ur_dict_t*)&old_to_shm);
+
+  /*  write 16-byte header  */
+  c3_d* hdr = (c3_d*)shm_y;
+  hdr[0] = root_s;
+  hdr[1] = dat_off;
+
+  return _SHM_HDR_SIZE + dat_off;
+}
+
+/*  _shm_lookup_noun(): resolve a shm-offset-space noun to a loom noun.
+**  does NOT gain a reference — callers manage use_w directly.
+**  returns c3n on failure.
+*/
+static c3_o
+_shm_lookup_noun(c3_d shm_noun, ur_dict64_t* dict, u3_noun* out)
+{
+  if ( _shm_is_cat(shm_noun) ) {
+    *out = (u3_noun)shm_noun;
+    return c3y;  //  direct atoms have no reference count
+  }
+  c3_d shm_off = shm_noun & ~0xc000000000000000ULL;
+  c3_d val;
+  if ( !ur_dict64_get(NULL, dict, (ur_nref)shm_off, &val) ) {
+    return c3n;
+  }
+  *out = (u3_noun)val;
+  return c3y;
+}
+
+/*  u3a_noun_from_shm(): deserialize shm buffer [shm_y] onto the loom.
+**
+**  single-dict two-phase approach using one ur_dict64_t:
+**    phase 1: linear scan — store reference counts (how many times each
+**             offset appears as hed, tel, or root) keyed by shm byte offset.
+**    phase 2: linear scan — for each entry, read its count from the dict,
+**             allocate the noun with use_w = count, overwrite the dict entry
+**             with the loom noun.  children always precede parents (post-order)
+**             so hed/tel lookups always find the already-allocated loom noun.
+**
+**  using one dict for both phases halves peak C-heap vs a two-dict approach.
+**  allocates atoms and cells on the home road.
+**  returns the root noun, or u3_none on failure.
+*/
+u3_weak
+u3a_noun_from_shm(const c3_y* shm_y, c3_d len_d)
+{
+  if ( len_d < _SHM_HDR_SIZE ) {
+    fprintf(stderr, "shm: from_shm: buffer too small\r\n");
+    return u3_none;
+  }
+
+  const c3_d* hdr    = (const c3_d*)shm_y;
+  c3_d        root_s = hdr[0];
+  c3_d        dat_d  = hdr[1];
+
+  if ( _SHM_HDR_SIZE + dat_d > len_d ) {
+    fprintf(stderr, "shm: from_shm: data_len overflow\r\n");
+    return u3_none;
+  }
+
+  const c3_y* dat_y = shm_y + _SHM_HDR_SIZE;
+
+  /*  single dict used for both phases:
+  **    phase 1: shm byte offset → reference count
+  **    phase 2: shm byte offset → loom noun (overwrites count after alloc)
+  **
+  **  counts fit in c3_d; loom nouns are also c3_d (u3_noun = uint64_t).
+  **  the overwrite is safe because children are always written before parents.
+  */
+  ur_dict64_t dict = {0};
+  ur_dict64_grow(NULL, &dict, ur_fib27, ur_fib28);
+
+  /*  phase 1: count references per shm offset  */
+
+  /*  count the root reference  */
+  if ( !_shm_is_cat(root_s) ) {
+    c3_d root_off = root_s & ~0xc000000000000000ULL;
+    c3_d cnt;
+    if ( !ur_dict64_get(NULL, &dict, (ur_nref)root_off, &cnt) ) cnt = 0;
+    ur_dict64_put(NULL, &dict, (ur_nref)root_off, cnt + 1);
+  }
+
+  /*  scan data section and count hed/tel references  */
+  {
+    c3_d off = 0;
+    while ( off < dat_d ) {
+      if ( off + sizeof(c3_d) > dat_d ) break;
+      const c3_d* p_d = (const c3_d*)(dat_y + off);
+      c3_d tag_or_len = *p_d;
+      if ( 0 == tag_or_len ) {
+        /*  cell: count hed and tel  */
+        if ( off + _SHM_CELL_SIZE > dat_d ) break;
+        const c3_d* fld_d = (const c3_d*)(dat_y + off + 8 + 8);
+        for ( c3_i fi = 0; fi < 2; fi++ ) {
+          c3_d ref_s = fld_d[fi];
+          if ( !_shm_is_cat(ref_s) ) {
+            c3_d ref_off = ref_s & ~0xc000000000000000ULL;
+            c3_d cnt;
+            if ( !ur_dict64_get(NULL, &dict, (ur_nref)ref_off, &cnt) ) cnt = 0;
+            ur_dict64_put(NULL, &dict, (ur_nref)ref_off, cnt + 1);
+          }
+        }
+        off += _SHM_CELL_SIZE;
+      }
+      else {
+        off += _SHM_ATOM_HDR + tag_or_len * sizeof(c3_d);
+      }
+    }
+  }
+
+  /*  phase 2: allocate nouns, overwriting counts with loom nouns  */
+
+  c3_d cur_off = 0;
+
+  while ( cur_off < dat_d ) {
+    if ( cur_off + sizeof(c3_d) > dat_d ) break;
+
+    c3_d         entry_off  = cur_off;
+    const c3_d*  p_d        = (const c3_d*)(dat_y + cur_off);
+    c3_d         tag_or_len = *p_d;
+
+    if ( 0 == tag_or_len ) {
+      /*  cell entry  */
+      if ( cur_off + _SHM_CELL_SIZE > dat_d ) {
+        fprintf(stderr, "shm: from_shm: cell truncated at %" PRIc3_d "\r\n", cur_off);
+        ur_dict_free((ur_dict_t*)&dict);
+        return u3_none;
+      }
+
+      const c3_h* p_h = (const c3_h*)(p_d + 1);
+      c3_h        mug_h = *p_h++;
+      p_h++;  //  skip pad
+      const c3_d* fld_d = (const c3_d*)p_h;
+      c3_d        hed_s = fld_d[0];
+      c3_d        tel_s = fld_d[1];
+
+      /*  read use_w from the count stored by phase 1  */
+      c3_d use_d;
+      if ( !ur_dict64_get(NULL, &dict, (ur_nref)entry_off, &use_d) ) use_d = 0;
+
+      /*  resolve hed/tel — children written first (post-order),
+      **  so their dict entries are already overwritten with loom nouns  */
+      u3_noun hed, tel;
+      if (  c3n == _shm_lookup_noun(hed_s, &dict, &hed)
+         || c3n == _shm_lookup_noun(tel_s, &dict, &tel) )
+      {
+        fprintf(stderr, "shm: from_shm: cell ref missing at %" PRIc3_d "\r\n", entry_off);
+        ur_dict_free((ur_dict_t*)&dict);
+        return u3_none;
+      }
+
+      c3_w*     new_w = u3a_celloc();
+      u3a_cell* new_u = (u3a_cell*)(void*)new_w;
+      new_u->use_w = (c3_w)use_d;
+      new_u->mug_h = mug_h;
+#ifdef VERE64
+      new_u->fut_h = 0;
+#endif
+      new_u->hed = hed;
+      new_u->tel = tel;
+
+      /*  overwrite the count with the loom noun  */
+      u3_noun new_c = u3a_to_pom(u3a_outa(new_w));
+      ur_dict64_put(NULL, &dict, (ur_nref)entry_off, (c3_d)new_c);
+      cur_off += _SHM_CELL_SIZE;
+    }
+    else {
+      /*  atom entry: tag_or_len is the data word count  */
+      c3_d len_w     = tag_or_len;
+      c3_d entry_siz = _SHM_ATOM_HDR + len_w * sizeof(c3_d);
+
+      if ( cur_off + entry_siz > dat_d ) {
+        fprintf(stderr, "shm: from_shm: atom truncated at %" PRIc3_d "\r\n", cur_off);
+        ur_dict_free((ur_dict_t*)&dict);
+        return u3_none;
+      }
+
+      const c3_h* p_h   = (const c3_h*)(p_d + 1);
+      c3_h        mug_h = *p_h++;
+      p_h++;  //  skip pad
+      const c3_d* data_d = (const c3_d*)p_h;
+
+      /*  read use_w from the count stored by phase 1  */
+      c3_d use_d;
+      if ( !ur_dict64_get(NULL, &dict, (ur_nref)entry_off, &use_d) ) use_d = 0;
+
+      c3_w*     new_w = u3a_walloc((c3_w)(c3_wiseof(u3a_atom) + len_w));
+      u3a_atom* new_u = (u3a_atom*)(void*)new_w;
+      new_u->use_w = (c3_w)use_d;
+      new_u->mug_h = mug_h;
+#ifdef VERE64
+      new_u->fut_h = 0;
+#endif
+      new_u->len_w = (c3_w)len_w;
+      for ( c3_d i = 0; i < len_w; i++ ) {
+        new_u->buf_w[i] = (c3_w)data_d[i];
+      }
+
+      /*  overwrite the count with the loom noun  */
+      u3_noun new_a = u3a_to_pug(u3a_outa(new_w));
+      ur_dict64_put(NULL, &dict, (ur_nref)entry_off, (c3_d)new_a);
+      cur_off += entry_siz;
+    }
+  }
+
+  /*  resolve root noun — dict entry is now the loom noun (phase 2 overwrote it)  */
+  u3_weak result;
+  if ( c3n == _shm_lookup_noun(root_s, &dict, &result) ) {
+    fprintf(stderr, "shm: from_shm: root noun not found\r\n");
+    ur_dict_free((ur_dict_t*)&dict);
+    return u3_none;
+  }
+
+  ur_dict_free((ur_dict_t*)&dict);
+  return result;
 }
